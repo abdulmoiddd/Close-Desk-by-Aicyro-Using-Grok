@@ -165,6 +165,9 @@ export class LocalVoiceCall {
 
   async start() {
     this.emit("state", "REQUESTING_PERMISSION");
+    // Wake the voice GPU now, while the caller answers the microphone prompt, so the
+    // greeting and first reply do not wait for it to start. Fire-and-forget.
+    fetchWithTrace("/api/voice-health", { method: "GET", timeout: 10000 }, generateCorrelationId()).catch(() => {});
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error("UNSUPPORTED_BROWSER");
       this.stream = await navigator.mediaDevices.getUserMedia({
