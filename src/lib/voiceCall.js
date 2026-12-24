@@ -11,12 +11,35 @@ const TARGET_RATE = 16000;
 const MIN_SPEECH_THRESHOLD = 0.015; // RMS floor so a silent room never triggers
 const NOISE_MULTIPLIER = 3.5;       // speech must be this far above the room noise
 const BOT_SPEAKING_BOOST = 2.5;     // demand more energy while the agent talks (echo guard)
-const START_FRAMES = 2;             // consecutive loud frames before speech counts
+const START_FRAMES = 2;             // consecutive loud frames (~85 ms each) before speech counts
 const END_SILENCE_MS = 500;         // quiet time that ends an utterance (lower = snappier, but cuts off slow talkers)
-const MIN_UTTERANCE_MS = 300;       // less voiced audio than this is a cough or click
+const MIN_UTTERANCE_MS = 300;       // less voiced audio than this is a cough or click (a short "yes" is ~300 ms)
 const MAX_UTTERANCE_MS = 20000;
 const PRE_ROLL_FRAMES = 5;          // audio kept from before speech was detected
 const ECHO_TAIL_MS = 350;           // echo guard stays on this long after audio stops
+
+// --- Noise filtering ---
+// Noise or the agent's own echo used to start a "turn" after ~170 ms of sound, which
+// cut the agent off; STT then heard nothing and the call fell back to "Listening..."
+// again and again. Now:
+const SPEECH_LOW_HZ = 100;          // band-pass on the mic: below is hum, rumble, desk thumps
+const SPEECH_HIGH_HZ = 4000;        // above is hiss and clicks; speech is still fully clear
+const BARGE_IN_MS = 500;            // speech needed before the agent is cut off mid-reply
+// Loudness that barely varies is a fan, AC or hum, not speech. Measured on 85 ms
+// frames (std / mean of loudness): fan and hiss 0.03 to 0.08; recorded speech never
+// below 0.26 over any 1 s window, but down to 0.11 over 0.5 s, so the drop decision
+// waits for 1 s and the earlier barge-in check uses a stricter limit.
+const STEADY_NOISE_CV = 0.15;       // over STEADY_WINDOW_FRAMES: steady noise, drop it
+const STEADY_WINDOW_FRAMES = 12;    // ~1 s, judged on the latest second so speech after a fan counts
+const BARGE_IN_NOISE_CV = 0.08;     // over the first ~0.5 s: too flat to cut the agent off
+
+function loudnessCv(rmsList) {
+  const mean = rmsList.reduce((a, b) => a + b, 0) / rmsList.length;
+  if (mean <= 0) return 0;
+  const sd = Math.sqrt(rmsList.reduce((a, b) => a + (b - mean) * (b - mean), 0) / rmsList.length);
+  return sd / mean;
+}
+const MAX_NOISE_FLOOR = 0.015;      // learned room noise never rises above this (quiet speakers stay heard)
 
 const MAX_TOOL_HOPS = 4;
 const WAIT_FOR_AUDIO_MS = 30000; // max time speech is ignored while the first reply audio is being made
@@ -124,6 +147,10 @@ export class LocalVoiceCall {
     this.turnInFlight = false;
     this.turnStartedAt = 0;      // when the current turn began (for the wait-for-first-audio guard)
     this.metrics = null;
+    this.uttMetrics = null;      // metrics of the utterance being recorded
+    this.uttRms = [];            // per-frame loudness of that utterance
+    this.lastUttRms = [];        // loudness of the last utterance sent to STT
+    this.pendingBargeIn = false; // speech started over the agent, not yet long enough to cut it off
   }
 
   emit(name, ...args) {
@@ -154,13 +181,22 @@ export class LocalVoiceCall {
       this.ctx = new AudioCtx();
       if (this.ctx.state === "suspended") await this.ctx.resume();
       this.source = this.ctx.createMediaStreamSource(this.stream);
+      // Speech-band filter: detection and the audio sent to STT both skip hum and hiss.
+      this.highpass = this.ctx.createBiquadFilter();
+      this.highpass.type = "highpass";
+      this.highpass.frequency.value = SPEECH_LOW_HZ;
+      this.lowpass = this.ctx.createBiquadFilter();
+      this.lowpass.type = "lowpass";
+      this.lowpass.frequency.value = SPEECH_HIGH_HZ;
       // ScriptProcessor is deprecated but works in every browser without a separate
       // worklet file; frames are small and the work per frame is trivial.
       this.processor = this.ctx.createScriptProcessor(4096, 1, 1);
       this.processor.onaudioprocess = (e) => this.onFrame(e.inputBuffer.getChannelData(0));
       this.sink = this.ctx.createGain();
       this.sink.gain.value = 0; // the processor only runs while connected; keep it silent
-      this.source.connect(this.processor);
+      this.source.connect(this.highpass);
+      this.highpass.connect(this.lowpass);
+      this.lowpass.connect(this.processor);
       this.processor.connect(this.sink);
       this.sink.connect(this.ctx.destination);
     } catch (error) {
@@ -189,12 +225,15 @@ export class LocalVoiceCall {
   cleanup() {
     try { this.processor && (this.processor.onaudioprocess = null); } catch (_) {}
     try { this.source?.disconnect(); } catch (_) {}
+    try { this.highpass?.disconnect(); } catch (_) {}
+    try { this.lowpass?.disconnect(); } catch (_) {}
     try { this.processor?.disconnect(); } catch (_) {}
     try { this.sink?.disconnect(); } catch (_) {}
     try { this.stream?.getTracks().forEach((t) => t.stop()); } catch (_) {}
     try { this.ctx?.close(); } catch (_) {}
     try { this.playCtx?.close(); } catch (_) {}
     this.stream = this.ctx = this.processor = this.source = this.sink = this.playCtx = null;
+    this.highpass = this.lowpass = null;
   }
 
   setMuted(muted) {
@@ -219,7 +258,7 @@ export class LocalVoiceCall {
     const loud = rms > threshold;
 
     if (!this.recording) {
-      if (!loud && !botTalking) this.noiseFloor = Math.max(0.002, this.noiseFloor * 0.95 + rms * 0.05);
+      if (!loud && !botTalking) this.noiseFloor = Math.min(MAX_NOISE_FLOOR, Math.max(0.002, this.noiseFloor * 0.95 + rms * 0.05));
       this.preRoll.push(frame);
       if (this.preRoll.length > PRE_ROLL_FRAMES) this.preRoll.shift();
 
@@ -235,50 +274,115 @@ export class LocalVoiceCall {
     this.recording.push(frame);
     this.utteranceMs += frameMs;
     // Hold the utterance open on anything near speech level, so a soft word
-    // between two pauses does not cut the sentence in half.
-    if (rms > threshold * 0.6) { this.silenceMs = 0; this.voicedMs += frameMs; }
+    // between two pauses does not cut the sentence in half. Only these voiced
+    // frames feed the steady-noise check, so the closing silence does not count.
+    if (rms > threshold * 0.6) { this.silenceMs = 0; this.voicedMs += frameMs; this.uttRms.push(rms); }
     else this.silenceMs += frameMs;
 
+    // A fan or AC never goes quiet, so its "utterance" would stay open for 20 s with the
+    // call stuck on Listening. Spot its flat loudness after ~1 s and drop it.
+    const recent = this.uttRms.slice(-STEADY_WINDOW_FRAMES);
+    if (recent.length >= STEADY_WINDOW_FRAMES && loudnessCv(recent) < STEADY_NOISE_CV) {
+      this.dropNoise();
+      return;
+    }
+    if (this.pendingBargeIn && this.voicedMs >= BARGE_IN_MS) {
+      const early = this.uttRms.slice(-6);
+      if (early.length >= 6 && loudnessCv(early) >= BARGE_IN_NOISE_CV) this.confirmBargeIn();
+    }
     if (this.silenceMs >= END_SILENCE_MS || this.utteranceMs >= MAX_UTTERANCE_MS) this.endUtterance();
   }
 
+  /** The open utterance is steady noise: forget it, learn its level, keep the agent going. */
+  dropNoise() {
+    const rmsList = this.uttRms;
+    this.recording = null;
+    this.uttMetrics = null;
+    this.uttRms = [];
+    this.pendingBargeIn = false;
+    this.silenceMs = 0;
+    this.utteranceMs = 0;
+    this.voicedMs = 0;
+    this.loudFrames = 0;
+    this.learnNoise(rmsList);
+    if (!this.turnInFlight && !this.speaking) this.emit("state", "LISTENING");
+  }
+
   beginUtterance(frameMs) {
-    const interrupted = this.speaking || this.turnInFlight;
-    if (interrupted) this.interrupt();
+    // Over the agent (speaking or preparing a reply), a sound only cuts it off once it
+    // has lasted BARGE_IN_MS: a cough, a door or the agent's own echo no longer does.
+    const overAgent = this.speaking || this.turnInFlight;
 
     this.recording = [...this.preRoll];
+    this.uttRms = [];
     this.preRoll = [];
     this.loudFrames = 0;
     this.silenceMs = 0;
     this.utteranceMs = this.recording.length * frameMs;
     this.voicedMs = START_FRAMES * frameMs;
 
-    this.metrics = {
+    this.uttMetrics = {
       turn_id: Date.now().toString(),
       speech_start: Date.now(),
       speech_stop: null, stt_completed: null, llm_done: null, first_audio: null, response_done: null,
-      interrupted,
+      interrupted: false,
       tools: [],
     };
-    this.emit("state", interrupted ? "INTERRUPTED" : "LISTENING");
-    this.emit("speechStarted", { bargeIn: interrupted });
+    this.pendingBargeIn = overAgent;
+    if (!overAgent) this.emit("speechStarted", { bargeIn: false });
+  }
+
+  confirmBargeIn() {
+    this.pendingBargeIn = false;
+    this.interrupt();
+    if (this.uttMetrics) this.uttMetrics.interrupted = true;
+    this.emit("state", "INTERRUPTED");
+    this.emit("speechStarted", { bargeIn: true });
+  }
+
+  /** Raise the learned room noise so a sound that was just rejected does not start a turn again. */
+  learnNoise(rmsList) {
+    if (!rmsList || rmsList.length === 0) return;
+    const sorted = [...rmsList].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)];
+    const floor = (median / NOISE_MULTIPLIER) * 1.15;
+    this.noiseFloor = Math.min(MAX_NOISE_FLOOR, Math.max(this.noiseFloor, floor));
   }
 
   endUtterance() {
     const chunks = this.recording;
     const durationMs = this.voicedMs;
-    const metrics = this.metrics;
+    const metrics = this.uttMetrics;
+    const rmsList = this.uttRms;
+    const wasPending = this.pendingBargeIn;
     this.recording = null;
+    this.uttMetrics = null;
+    this.uttRms = [];
+    this.pendingBargeIn = false;
     this.silenceMs = 0;
     this.utteranceMs = 0;
     this.voicedMs = 0;
     this.loudFrames = 0;
 
+    // A sound over the agent that never reached BARGE_IN_MS: the agent keeps going.
+    if (wasPending) return;
+
     if (durationMs < MIN_UTTERANCE_MS) {
-      this.metrics = null;
-      this.emit("state", "LISTENING");
+      if (!this.turnInFlight) this.emit("state", "LISTENING");
       return;
     }
+    // Speech rises and falls from syllable to syllable; a fan, AC or hum stays flat.
+    // Short sounds get the stricter limit, since half a second of speech can look flat.
+    if (rmsList.length >= 6) {
+      const limit = rmsList.length >= STEADY_WINDOW_FRAMES ? STEADY_NOISE_CV : BARGE_IN_NOISE_CV;
+      if (loudnessCv(rmsList) < limit) {
+        this.learnNoise(rmsList);
+        if (!this.turnInFlight) this.emit("state", "LISTENING");
+        return;
+      }
+    }
+    this.metrics = metrics;
+    this.lastUttRms = rmsList;
     if (metrics) metrics.speech_stop = Date.now();
     this.emit("speechStopped");
     this.processUtterance(chunks, metrics);
@@ -316,6 +420,8 @@ export class LocalVoiceCall {
     // Noise, breaths and single stray syllables transcribe to little or nothing.
     const clean = String(text || "").replace(/[^\w\s]/g, "").trim();
     if (!clean) {
+      // STT heard no words: this sound was noise, so learn it and stop reacting to it.
+      this.learnNoise(this.lastUttRms);
       this.turnInFlight = false;
       this.metrics = null;
       this.emit("state", "LISTENING");
