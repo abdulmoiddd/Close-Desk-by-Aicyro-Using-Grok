@@ -11,9 +11,31 @@ import { normalizeKokoroVoice } from "./kokoroVoices";
 // network hop per request. If that is unavailable or fails, it uses /api/voice-stt and
 // /api/tts as before.
 const DIRECT_REFRESH_MARGIN_S = 120; // renew the call token this long before it expires
-// Short clips in Saad's voice, played the moment the caller's words are recognised, so the
-// caller hears a reply while the full answer is still being written and spoken.
-const ACK_CLIPS = ["/voice/ack/ack1.wav", "/voice/ack/ack2.wav", "/voice/ack/ack3.wav"];
+// Short clips in Saad's voice (public/voice/ack/<name>.wav), played the moment the caller's
+// words are recognised, so the caller hears a reply while the full answer is still being
+// written and spoken. The clip is picked to fit what the caller said, and none of the last
+// three is repeated.
+const ACK_GROUPS = {
+  // The caller describes a problem or something going wrong.
+  problem: ["oh-i-see", "i-get-what-you-mean", "right-okay"],
+  // The caller asks something.
+  question: ["gotcha", "right-okay", "oh-i-see"],
+  // A one- or two-word answer such as "yes", "no", "tomorrow".
+  short: ["gotcha", "right-okay"],
+  // Anything else.
+  general: ["gotcha", "makes-sense", "thats-fair", "hmm-interesting", "oh-really", "right-okay", "alright-go-on", "okay-and-then"],
+};
+const ACK_NAMES = [...new Set(Object.values(ACK_GROUPS).flat())];
+const ACK_PROBLEM = /\b(leak\w*|burst|broke|broken|flood\w*|emergenc\w*|not working|doesn'?t work|stopped|problem|issue|miss(ed|ing)?|lost|losing|frustrat\w*|stress\w*|worr\w*|bad|damage\w*|sorry|urgent|no heat|no hot water)\b/i;
+const ACK_QUESTION = /(\?\s*$)|^(what|how|when|where|why|who|which|can|could|do|does|did|is|are|will|would|should)\b/i;
+
+function ackGroupFor(userText) {
+  const t = String(userText || "").trim();
+  if (ACK_PROBLEM.test(t)) return "problem";
+  if (ACK_QUESTION.test(t)) return "question";
+  if (t.split(/\s+/).filter(Boolean).length <= 2) return "short";
+  return "general";
+}
 
 function cleanForSpeech(text) {
   return String(text || "").replace(/\|/g, " ").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim();
@@ -463,7 +485,7 @@ export class LocalVoiceCall {
     }
 
     this.emit("userTranscript", text.trim());
-    this.playAck(myTurn);
+    this.playAck(myTurn, text);
     await this.runTurn(text.trim(), myTurn, metrics);
   }
 
@@ -745,22 +767,30 @@ export class LocalVoiceCall {
 
   async loadAcks() {
     if (this.ackBlobs) return;
-    this.ackBlobs = [];
-    const blobs = await Promise.all(ACK_CLIPS.map((u) => fetch(u).then((r) => (r.ok ? r.blob() : null)).catch(() => null)));
-    this.ackBlobs = blobs.filter(Boolean);
+    this.ackBlobs = {};
+    this.recentAcks = [];
+    await Promise.all(ACK_NAMES.map((name) => fetch(`/voice/ack/${name}.wav`)
+      .then((r) => (r.ok ? r.blob() : null))
+      .then((blob) => { if (blob) this.ackBlobs[name] = blob; })
+      .catch(() => {})));
   }
 
-  /** Play a short "Okay." right away, queued ahead of the reply's first sentence. */
-  playAck(myTurn) {
-    const clips = this.ackBlobs || [];
-    if (this.getMuted() || clips.length === 0) return;
-    let i = Math.floor(Math.random() * clips.length);
-    if (clips.length > 1 && i === this.lastAck) i = (i + 1) % clips.length;
-    this.lastAck = i;
+  /** Play a short acknowledgment that fits what the caller said, queued ahead of the reply. */
+  playAck(myTurn, userText) {
+    const loaded = this.ackBlobs || {};
+    if (this.getMuted()) return;
+    const group = (ACK_GROUPS[ackGroupFor(userText)] || []).filter((n) => loaded[n]);
+    const pool = group.length ? group : ACK_NAMES.filter((n) => loaded[n]);
+    if (pool.length === 0) return;
+    const fresh = pool.filter((n) => !this.recentAcks.includes(n));
+    const choices = fresh.length ? fresh : pool;
+    const name = choices[Math.floor(Math.random() * choices.length)];
+    this.recentAcks = [name, ...this.recentAcks].slice(0, 3);
+    const blob = loaded[name];
     const playbackId = this.playbackId;
     const run = async () => {
       if (playbackId !== this.playbackId || this.stopped || myTurn !== this.turnId) return;
-      await this.playBlob(clips[i], playbackId, myTurn, null);
+      await this.playBlob(blob, playbackId, myTurn, null);
     };
     const done = this.playbackTail.then(run, run);
     const tail = done.catch(() => {});
