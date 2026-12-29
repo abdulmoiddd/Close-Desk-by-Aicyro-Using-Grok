@@ -37,7 +37,7 @@ async function handler(req, res, apiLogger) {
   // 1. Enforce 16KB body size cap (returns 413)
   if (!validateRequestBodySize(req, res, 16384)) return;
 
-  const { text, voiceId, speed } = req.body || {};
+  const { text, voiceId, speed, fast } = req.body || {};
 
   // 2. Validate payload fields (returns 400)
   if (!text || typeof text !== "string" || text.trim().length === 0) {
@@ -74,6 +74,7 @@ async function handler(req, res, apiLogger) {
     const upstream = await localSynthesize(spoken, {
       voiceId: resolvedVoice,
       speed: typeof speed === "number" && Number.isFinite(speed) ? speed : 1.0,
+      fast: fast === true, // first short piece of a voice reply: fewer steps, ready sooner
     });
     const wavBuffer = Buffer.from(await upstream.arrayBuffer());
     const duration_ms = Date.now() - startTime;
