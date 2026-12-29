@@ -726,6 +726,22 @@ export default function AicyroChatbot({ tenantId: propTenantId, siteMode = false
     if (isOpen && messages.length === 0) { setStep(STEPS.AI_CHAT_MODE); addBotMessage(botConfig.greetingMessage, [], true); }
   }, [isOpen, messages.length, botConfig.greetingMessage]);
 
+  // Opening the widget wakes the voice server (its /health call starts Saad's GPU voice),
+  // so it is ready by the time the visitor starts a call. Repeated at most every 5 minutes
+  // while the widget stays open; the GPU sleeps 15 minutes after its last use.
+  const lastVoiceWakeRef = useRef(0);
+  useEffect(() => {
+    if (!isOpen || !botConfig.voiceChatAgent || !botConfig.voiceEnabled) return undefined;
+    const wake = () => {
+      if (Date.now() - lastVoiceWakeRef.current < 5 * 60 * 1000) return;
+      lastVoiceWakeRef.current = Date.now();
+      fetchWithTrace("/api/voice-health", { method: "GET", timeout: 10000 }, generateCorrelationId()).catch(() => {});
+    };
+    wake();
+    const timer = setInterval(wake, 5 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [isOpen, botConfig.voiceChatAgent, botConfig.voiceEnabled]);
+
   useEffect(() => {
     if (isOpen && !isProcessing && [STEPS.AI_CHAT_MODE].includes(step) && agentMode === "text" && inputRef.current) { const timer = setTimeout(() => { inputRef.current?.focus(); }, 50); return () => clearTimeout(timer); }
   }, [isOpen, isProcessing, step, agentMode]);
