@@ -505,6 +505,11 @@ export default function AicyroChatbot({ tenantId: propTenantId, siteMode = false
       greeting: spokenGreeting,
       voiceId: botConfig.botVoice,
       getMuted: () => isMutedRef.current,
+      // One memory for both modes: the call starts with everything already said in the
+      // text chat or an earlier call ("|" only splits text bubbles, so it is dropped).
+      history: messagesRef.current
+        .filter((m) => (m.role === "user" || m.role === "bot") && m.text)
+        .map((m) => ({ role: m.role === "bot" ? "assistant" : "user", content: String(m.text).replace(/\s*\|\s*/g, " ") })),
       on: {
         state: (next) => setVoiceState(next),
         started: () => {
@@ -524,7 +529,9 @@ export default function AicyroChatbot({ tenantId: propTenantId, siteMode = false
           setMessages((prev) => [...prev, { role: "user", text, id: Date.now() + Math.random(), channel: "voice" }]);
         },
         botMessage: (text) => {
-          setMessages((prev) => [...prev, { role: "bot", text, id: Date.now() + Math.random(), instant: true, spoken: true, channel: "voice" }]);
+          // "|" is the text chat's bubble splitter; in a voice reply it would show up as a literal mark.
+          const shown = String(text).replace(/\s*\|\s*/g, " ").trim();
+          setMessages((prev) => [...prev, { role: "bot", text: shown, id: Date.now() + Math.random(), instant: true, spoken: true, channel: "voice" }]);
         },
         tool: ({ name, args, status, duration_ms }) => {
           const context = { tool_name: name, result_status: status };
