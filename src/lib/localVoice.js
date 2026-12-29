@@ -93,7 +93,7 @@ export async function localTranscribe(
  */
 export async function localSynthesize(
   text,
-  { voiceId, speed = 1.0, signal } = {},
+  { voiceId, speed = 1.0, fast = false, signal } = {},
 ) {
   const voice = resolveKokoroVoice(voiceId);
   const response = await voiceFetch(
@@ -101,7 +101,7 @@ export async function localSynthesize(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, voice, speed }),
+      body: JSON.stringify({ text, voice, speed, fast: Boolean(fast) }),
       signal,
     },
     "Local Kokoro TTS",
