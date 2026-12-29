@@ -4,6 +4,20 @@
 // (Kokoro-82M trained Sadaqat voice) turn loop. Every call goes through /api routes.
 
 import { generateCorrelationId, fetchWithTrace } from "./tracer";
+import { normalizeKokoroVoice } from "./kokoroVoices";
+
+// Speed: during a call the browser sends speech-to-text and text-to-speech straight to
+// the voice server with a short-lived call token from /api/voice-token, which skips one
+// network hop per request. If that is unavailable or fails, it uses /api/voice-stt and
+// /api/tts as before.
+const DIRECT_REFRESH_MARGIN_S = 120; // renew the call token this long before it expires
+// Short clips in Saad's voice, played the moment the caller's words are recognised, so the
+// caller hears a reply while the full answer is still being written and spoken.
+const ACK_CLIPS = ["/voice/ack/ack1.wav", "/voice/ack/ack2.wav", "/voice/ack/ack3.wav"];
+
+function cleanForSpeech(text) {
+  return String(text || "").replace(/\|/g, " ").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim();
+}
 
 const TARGET_RATE = 16000;
 
@@ -12,7 +26,7 @@ const MIN_SPEECH_THRESHOLD = 0.015; // RMS floor so a silent room never triggers
 const NOISE_MULTIPLIER = 3.5;       // speech must be this far above the room noise
 const BOT_SPEAKING_BOOST = 2.5;     // demand more energy while the agent talks (echo guard)
 const START_FRAMES = 2;             // consecutive loud frames (~85 ms each) before speech counts
-const END_SILENCE_MS = 500;         // quiet time that ends an utterance (lower = snappier, but cuts off slow talkers)
+const END_SILENCE_MS = 400;         // quiet time that ends an utterance (lower = snappier, but cuts off slow talkers)
 const MIN_UTTERANCE_MS = 300;       // less voiced audio than this is a cough or click (a short "yes" is ~300 ms)
 const MAX_UTTERANCE_MS = 20000;
 const PRE_ROLL_FRAMES = 5;          // audio kept from before speech was detected
@@ -172,6 +186,8 @@ export class LocalVoiceCall {
     // Wake the voice GPU now, while the caller answers the microphone prompt, so the
     // greeting and first reply do not wait for it to start. Fire-and-forget.
     fetchWithTrace("/api/voice-health", { method: "GET", timeout: 10000 }, generateCorrelationId()).catch(() => {});
+    this.directPromise = this.prepareDirect();
+    this.loadAcks();
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error("UNSUPPORTED_BROWSER");
       this.stream = await navigator.mediaDevices.getUserMedia({
@@ -406,15 +422,26 @@ export class LocalVoiceCall {
     let text = "";
     try {
       const wav = encodeWav(chunks, this.ctx ? this.ctx.sampleRate : 48000);
-      const txId = generateCorrelationId();
-      const response = await fetchWithTrace(
-        "/api/voice-stt",
-        { method: "POST", headers: this.headers({ "Content-Type": "audio/wav", "x-voice-session": this.sessionId }), body: wav, timeout: 20000 },
-        txId,
-      );
+      const direct = await this.directFetch("/v1/stt", () => {
+        const form = new FormData();
+        form.append("audio", new Blob([wav], { type: "audio/wav" }), "speech.wav");
+        form.append("language", "en");
+        return { method: "POST", body: form };
+      }, 20000);
       if (myTurn !== this.turnId) return;
-      if (!response.ok) throw new Error(`STT ${response.status}`);
-      ({ text } = await response.json());
+      if (direct) {
+        ({ text } = await direct.json());
+      } else {
+        const txId = generateCorrelationId();
+        const response = await fetchWithTrace(
+          "/api/voice-stt",
+          { method: "POST", headers: this.headers({ "Content-Type": "audio/wav", "x-voice-session": this.sessionId }), body: wav, timeout: 20000 },
+          txId,
+        );
+        if (myTurn !== this.turnId) return;
+        if (!response.ok) throw new Error(`STT ${response.status}`);
+        ({ text } = await response.json());
+      }
     } catch (error) {
       if (myTurn !== this.turnId) return;
       this.turnInFlight = false;
@@ -436,6 +463,7 @@ export class LocalVoiceCall {
     }
 
     this.emit("userTranscript", text.trim());
+    this.playAck(myTurn);
     await this.runTurn(text.trim(), myTurn, metrics);
   }
 
@@ -496,7 +524,7 @@ export class LocalVoiceCall {
       // and models like to open with one long sentence. Break the very first chunk at
       // its first clause boundary (comma, semicolon, colon) once it has some length.
       if (!spokeFirstChunk && !force) {
-        const clause = pending.match(/^(.{24,}?[,;:])\s/s);
+        const clause = pending.match(/^(.{16,}?[,;:])\s/s);
         if (clause) {
           onSentence(clause[1].trim());
           pending = pending.slice(clause[0].length);
@@ -573,13 +601,14 @@ export class LocalVoiceCall {
     this.messages.push({ role: "user", content: userText });
     const base = this.messages.length; // history is rolled back to here if the request fails
     const spoken = []; // playback promises, awaited before the turn is declared finished
+    let firstPiece = true; // the first piece of each reply is made with fewer steps so it is ready sooner
 
     try {
       for (let hop = 0; hop < MAX_TOOL_HOPS; hop++) {
         this.emit("state", "PROCESSING");
         const reply = await this.chatStream(this.messages, myTurn, (sentence) => {
           // Fires mid-stream: synthesis starts now, playback is queued in order.
-          if (myTurn === this.turnId) spoken.push(this.speak(sentence, myTurn, metrics));
+          if (myTurn === this.turnId) { spoken.push(this.speak(sentence, myTurn, metrics, firstPiece)); firstPiece = false; }
         });
         if (myTurn !== this.turnId || !reply) return;
         if (metrics) metrics.llm_done = Date.now();
@@ -672,11 +701,88 @@ export class LocalVoiceCall {
     if (myTurn === this.turnId && !this.turnInFlight && !this.recording) this.emit("state", "LISTENING");
   }
 
-  fetchSpeech(sentence) {
+  // ------------------------------------------------------ direct to the voice server
+
+  /** Ask the site for a call token. Resolves to { url, token, expires_at } or null. */
+  async prepareDirect() {
+    try {
+      const r = await fetch("/api/voice-token", { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body: JSON.stringify({ session_id: this.sessionId }) });
+      const d = r.ok ? await r.json() : null;
+      this.direct = d && d.direct && d.url ? d : null;
+    } catch (_) {
+      this.direct = null;
+    }
+    return this.direct;
+  }
+
+  /**
+   * One request straight to the voice server. Returns the Response, or null when the
+   * caller should use the /api route instead (no token, network or CORS error, refused).
+   * A network or CORS error turns direct mode off for the rest of the call.
+   */
+  async directFetch(path, makeInit, timeoutMs) {
+    if (this.directOff) return null;
+    let d = this.direct || (await this.directPromise);
+    if (!d) return null;
+    if (d.token && d.expires_at - Date.now() / 1000 < DIRECT_REFRESH_MARGIN_S) d = await this.prepareDirect();
+    for (let attempt = 0; d && attempt < 2; attempt++) {
+      const init = makeInit();
+      init.headers = { ...(init.headers || {}), ...(d.token ? { "X-Voice-Session": d.token } : {}) };
+      try {
+        const r = await fetch(`${d.url}${path}`, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+        if (r.ok) return r;
+        if (r.status === 401 && attempt === 0) { d = await this.prepareDirect(); continue; }
+        return null;
+      } catch (error) {
+        if (error?.name !== "TimeoutError") this.directOff = true;
+        return null;
+      }
+    }
+    return null;
+  }
+
+  // ----------------------------------------------------------- acknowledgments
+
+  async loadAcks() {
+    if (this.ackBlobs) return;
+    this.ackBlobs = [];
+    const blobs = await Promise.all(ACK_CLIPS.map((u) => fetch(u).then((r) => (r.ok ? r.blob() : null)).catch(() => null)));
+    this.ackBlobs = blobs.filter(Boolean);
+  }
+
+  /** Play a short "Okay." right away, queued ahead of the reply's first sentence. */
+  playAck(myTurn) {
+    const clips = this.ackBlobs || [];
+    if (this.getMuted() || clips.length === 0) return;
+    let i = Math.floor(Math.random() * clips.length);
+    if (clips.length > 1 && i === this.lastAck) i = (i + 1) % clips.length;
+    this.lastAck = i;
+    const playbackId = this.playbackId;
+    const run = async () => {
+      if (playbackId !== this.playbackId || this.stopped || myTurn !== this.turnId) return;
+      await this.playBlob(clips[i], playbackId, myTurn, null);
+    };
+    const done = this.playbackTail.then(run, run);
+    const tail = done.catch(() => {});
+    this.playbackTail = tail;
+    // If no reply audio got queued behind it, the agent is no longer speaking.
+    tail.then(() => { if (this.playbackTail === tail && playbackId === this.playbackId) this.speaking = false; });
+  }
+
+  fetchSpeech(sentence, fast = false) {
+    const directJob = this.directFetch("/v1/tts", () => ({
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: cleanForSpeech(sentence), voice: normalizeKokoroVoice(this.voiceId), fast }),
+    }), 20000).then((r) => (r ? r.blob() : null)).catch(() => null);
+    return directJob.then((blob) => blob || this.fetchSpeechViaSite(sentence, fast));
+  }
+
+  fetchSpeechViaSite(sentence, fast) {
     const txId = generateCorrelationId();
     return fetchWithTrace(
       "/api/tts",
-      { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body: JSON.stringify({ text: sentence, voiceId: this.voiceId, session_id: this.sessionId }), timeout: 60000 },
+      { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body: JSON.stringify({ text: sentence, voiceId: this.voiceId, session_id: this.sessionId, fast }), timeout: 60000 },
       txId,
     )
       .then(async (r) => { if (!r.ok) throw new Error(`TTS ${r.status}`); return r.blob(); })
@@ -688,13 +794,13 @@ export class LocalVoiceCall {
    * order, so the first one is audible while the rest are still being generated.
    * Resolves when this reply has finished playing (or been cut off).
    */
-  speak(text, myTurn, metrics) {
+  speak(text, myTurn, metrics, fast = false) {
     if (this.getMuted()) return Promise.resolve();
     const playbackId = this.playbackId;
     // Synthesis is queued one sentence at a time so the first sentence starts
     // playing as soon as local Kokoro finishes it while sentence N+1 synthesises.
-    const blobs = splitSentences(text).map((sentence) => {
-      const job = this.synthTail.then(() => (playbackId === this.playbackId && !this.stopped ? this.fetchSpeech(sentence) : null));
+    const blobs = splitSentences(text).map((sentence, i) => {
+      const job = this.synthTail.then(() => (playbackId === this.playbackId && !this.stopped ? this.fetchSpeech(sentence, fast && i === 0) : null));
       this.synthTail = job.catch(() => {});
       return job;
     });
