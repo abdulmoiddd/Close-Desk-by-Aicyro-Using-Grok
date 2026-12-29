@@ -110,7 +110,7 @@ export class LocalVoiceCall {
    * @param {() => boolean} opts.getMuted
    * @param {object} opts.on          event callbacks, see emit() uses below
    */
-  constructor({ sessionId, tenantId, greeting, voiceId, getMuted, on = {} }) {
+  constructor({ sessionId, tenantId, greeting, voiceId, getMuted, history = [], on = {} }) {
     this.sessionId = sessionId;
     this.tenantId = tenantId;
     this.greeting = greeting;
@@ -118,7 +118,11 @@ export class LocalVoiceCall {
     this.getMuted = getMuted || (() => false);
     this.on = on;
 
-    this.messages = [];          // OpenAI-format history, always kept valid
+    // OpenAI-format history, always kept valid. It starts with whatever was already said
+    // in the text chat or an earlier call, so the agent never asks the same thing twice.
+    this.messages = (Array.isArray(history) ? history : [])
+      .filter((m) => (m.role === "user" || m.role === "assistant") && String(m.content || "").trim())
+      .map((m) => ({ role: m.role, content: String(m.content).trim() }));
     this.versions = null;
     this.stopped = false;
     this.turnId = 0;             // bumped to invalidate any in-flight turn
@@ -651,10 +655,18 @@ export class LocalVoiceCall {
   }
 
   async sayGreeting() {
-    const text = String(this.greeting || "").replace(/\|/g, " ").replace(/\s+/g, " ").trim();
+    const clean = (s) => String(s || "").replace(/\|/g, " ").replace(/\s+/g, " ").trim();
+    // Mid-conversation (the visitor already said something in text chat or an earlier
+    // call): don't greet and ask "how can I help" again, just pick up from there.
+    const resuming = this.messages.some((m) => m.role === "user");
+    const text = resuming ? "Okay, I'm here. Go ahead whenever you're ready." : clean(this.greeting);
     if (!text) return;
-    this.messages.push({ role: "assistant", content: text });
-    this.emit("botMessage", text);
+    // The text chat already showed its greeting: say it aloud, but don't add it twice.
+    const alreadyShown = !resuming && this.messages.some((m) => m.role === "assistant");
+    if (!alreadyShown) {
+      this.messages.push({ role: "assistant", content: text });
+      this.emit("botMessage", text);
+    }
     const myTurn = this.turnId;
     await this.speak(text, myTurn, null);
     if (myTurn === this.turnId && !this.turnInFlight && !this.recording) this.emit("state", "LISTENING");
