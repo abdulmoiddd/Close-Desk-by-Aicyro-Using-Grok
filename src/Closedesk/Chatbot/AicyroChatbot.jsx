@@ -684,20 +684,29 @@ export default function AicyroChatbot({ tenantId: propTenantId, siteMode = false
   useEffect(() => { firebaseDbIdRef.current = firebaseDbId; }, [firebaseDbId]);
   const hasFiredUnload = useRef(false);
   useEffect(() => { leadDataRef.current = leadData; }, [leadData]);
-  useEffect(() => { messagesRef.current = messages; }, [messages]);
+  const savedMessageCountRef = useRef(0);
+  useEffect(() => {
+    messagesRef.current = messages;
+    // New messages since the last save on leave: save again next time the visitor leaves or switches tabs.
+    if (messages.length > savedMessageCountRef.current) hasFiredUnload.current = false;
+  }, [messages]);
 
   useEffect(() => {
     const handleUnload = () => {
       if (hasFiredUnload.current) return;
       const currentLead = leadDataRef.current; const currentMessages = messagesRef.current;
-      if (currentMessages.length > 1 && currentLead.booking_status !== "Meeting Booked") {
+      if (currentMessages.length > 1) {
         hasFiredUnload.current = true;
+        savedMessageCountRef.current = currentMessages.length;
+        // A booked lead keeps its status; it only gets the rest of the conversation.
+        const booked = currentLead.booking_status === "Meeting Booked";
         const currentTranscript = currentMessages.map((m) => `[${m.role.toUpperCase()}]: ${m.text || m.content || "Interaction"}`).join("\n");
         const payload = {
           source: "Website AI Front Desk", source_page: typeof window !== "undefined" ? window.location.href : "Unknown",
           anonId: getOrCreateAnonId() || "unknown", deviceName: getReadableDeviceName(), full_conversation_transcript: currentTranscript,
           conversation_started_at: sessionStartTime, last_interaction_at: new Date().toISOString(), conversation_ended_at: new Date().toISOString(),
-          firebaseId: firebaseDbIdRef.current, ...currentLead, is_abandoned: true, booking_status: "Abandoned Mid-Conversation",
+          firebaseId: firebaseDbIdRef.current, ...currentLead,
+          ...(booked ? {} : { is_abandoned: true, booking_status: "Abandoned Mid-Conversation" }),
         };
         const sanitizedPayload = Object.fromEntries(Object.entries(payload).map(([k, v]) => [k, v === undefined || v === null ? "" : v]));
         fetchWithTrace("/api/leads", { method: "POST", headers: { "Content-Type": "application/json", "x-tenant-id": tenantId }, body: JSON.stringify(sanitizedPayload), keepalive: true }, generateCorrelationId()).catch(() => {});
