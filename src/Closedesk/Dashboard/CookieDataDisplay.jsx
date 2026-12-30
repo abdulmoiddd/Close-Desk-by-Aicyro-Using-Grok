@@ -132,14 +132,16 @@ export default function CookieDataDisplay() {
 
   // --- Apply Search Text Filter ---
   if (searchQuery.trim()) {
-    const query = searchQuery.toLowerCase();
+    const query = searchQuery.trim().toLowerCase();
     displayCookies = displayCookies.filter((cookie) => {
       const nameMatch = cookie.username?.toLowerCase().includes(query);
       const regionMatch = cookie.timeZone?.toLowerCase().includes(query);
       const ipMatch = cookie.ipAddress?.toLowerCase().includes(query);
       const cityMatch = cookie.ipLocation?.city?.toLowerCase().includes(query);
       const countryMatch = cookie.ipLocation?.country?.toLowerCase().includes(query);
-      return nameMatch || regionMatch || ipMatch || cityMatch || countryMatch;
+      // The visitor ID is the same one saved on their leads, so it finds this visitor from either page.
+      const idMatch = String(cookie.anonId || cookie.id || "").toLowerCase().includes(query);
+      return nameMatch || regionMatch || ipMatch || cityMatch || countryMatch || idMatch;
     });
   }
 
@@ -421,7 +423,7 @@ export default function CookieDataDisplay() {
                 <input
                   type="text"
                   aria-label="Search sessions"
-                  placeholder="Search name, IP, location..."
+                  placeholder="Search name, visitor ID, IP, location..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   className="cd-input pl-8 pr-9"
