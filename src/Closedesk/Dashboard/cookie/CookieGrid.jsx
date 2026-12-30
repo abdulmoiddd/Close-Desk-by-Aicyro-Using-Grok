@@ -222,8 +222,8 @@ export default function CookieGrid({
                 <dl className="cd-dl">
                   <dt>Host Origin</dt>
                   <dd className="cd-mono truncate">{cookie.hostUrl || "Direct"}</dd>
-                  <dt>ID</dt>
-                  <dd className="cd-mono truncate text-ink-2">{cookie.anonId}</dd>
+                  <dt>Visitor ID</dt>
+                  <dd className="cd-mono break-all text-ink-2">{cookie.anonId}</dd>
                 </dl>
               </div>
             </div>
