@@ -10,7 +10,7 @@
 // documented behaviour is what an unconfigured site does.
 import { ref, set } from "firebase/database";
 import { db } from "./firebase";
-import { setStrictCookie, getOrCreateAnonId, ANON_ID_COOKIE } from "./cookiePersonalization";
+import { getOrCreateAnonId, rememberVisitorId } from "./cookiePersonalization";
 import { createWebsiteLogger } from "./loggerPresets";
 import { generateCorrelationId } from "./tracer";
 
@@ -186,7 +186,7 @@ export async function recordConsentVisit(consentStatus, options = {}) {
     let recordId = anonId;
     if (result && result.anonId && result.anonId !== anonId) {
       recordId = result.anonId;
-      setStrictCookie(ANON_ID_COOKIE, recordId, 30);
+      rememberVisitorId(recordId);
     }
 
     // 2. Direct client RTDB sync for real-time reactivity (written to the resolved record)
