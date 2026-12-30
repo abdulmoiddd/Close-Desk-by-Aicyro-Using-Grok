@@ -62,6 +62,7 @@ export default function Conversations({ onLogout }) {
         (convo.name && convo.name.toLowerCase().includes(searchString)) ||
         (convo.email && convo.email.toLowerCase().includes(searchString)) ||
         (convo.id && convo.id.toLowerCase().includes(searchString)) ||
+        (convo.anonId && String(convo.anonId).toLowerCase().includes(searchString)) ||
         (convo.full_conversation_transcript &&
           convo.full_conversation_transcript
             .toLowerCase()
