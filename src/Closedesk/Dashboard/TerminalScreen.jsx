@@ -83,6 +83,8 @@ export default function LeadScreen({ onLogout }) {
           return {
             ...lead,
             id: lead.firebaseId || key,
+            // The visitor's lasting ID: the same on every visit, and the same one the Cookie page shows.
+            visitor_id: lead.anonId && lead.anonId !== "unknown" ? String(lead.anonId) : "",
             name: lead.name || "Anonymous",
             timestamp: lead.last_interaction_at || lead.conversation_started_at || null,
             deviceName: lead.deviceName || "Unknown Device",
@@ -139,7 +141,7 @@ export default function LeadScreen({ onLogout }) {
   };
 
   const filteredLeads = leads.filter((lead) => {
-    const searchString = searchTerm.toLowerCase();
+    const searchString = searchTerm.trim().toLowerCase();
 
     const matchesSearch =
       !searchTerm ||
@@ -149,7 +151,8 @@ export default function LeadScreen({ onLogout }) {
       lead.business_name?.toLowerCase().includes(searchString) ||
       lead.business_type?.toLowerCase().includes(searchString) ||
       lead.location?.toLowerCase().includes(searchString) ||
-      lead.id?.toLowerCase().includes(searchString);
+      lead.id?.toLowerCase().includes(searchString) ||
+      lead.visitor_id?.toLowerCase().includes(searchString);
 
     const matchesScore = filterScore === "All" || lead.lead_score?.toLowerCase() === filterScore.toLowerCase();
 
@@ -252,7 +255,7 @@ export default function LeadScreen({ onLogout }) {
             <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-2" />
             <input
               type="text"
-              placeholder="Search leads, emails, business, or locations..."
+              placeholder="Search leads, emails, visitor ID, or locations..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               aria-label="Search leads"
@@ -414,6 +417,9 @@ export default function LeadScreen({ onLogout }) {
                       {selectedLead.booking_status || "Captured"}
                     </span>
                     <span className="cd-mono break-all text-ink-2">Ref: {selectedLead.id}</span>
+                    {selectedLead.visitor_id && (
+                      <span className="cd-mono break-all text-ink-2">Visitor: {selectedLead.visitor_id}</span>
+                    )}
                   </div>
                   <h2 className="cd-h1">{selectedLead.name || "Anonymous Prospect"}</h2>
                   {selectedLead.email && (
@@ -437,6 +443,7 @@ export default function LeadScreen({ onLogout }) {
                       <dt>Location</dt><dd>{selectedLead.location || "—"}</dd>
                       <dt>Company</dt><dd>{selectedLead.business_name || selectedLead.business_type || "—"}</dd>
                       <dt>Device</dt><dd>{selectedLead.deviceName || "—"}</dd>
+                      <dt>Visitor ID</dt><dd className="cd-mono break-all">{selectedLead.visitor_id || "—"}</dd>
                     </dl>
                   </div>
 
